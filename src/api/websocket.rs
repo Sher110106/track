@@ -1,5 +1,6 @@
 use crate::api::types::*;
 use crate::coordinator::TransferCoordinator;
+use crate::events::EventBroadcaster;
 use axum::{
     extract::{
         ws::{Message, WebSocket},
@@ -97,5 +98,75 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("TransferCompleted"));
         assert!(json.contains("test-456"));
+    }
+}
+
+/// WebSocket handler for real-time event streaming
+pub async fn event_stream_handler(
+    ws: WebSocketUpgrade,
+    State(broadcaster): State<Arc<EventBroadcaster>>,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_event_stream(socket, broadcaster))
+}
+
+async fn handle_event_stream(mut socket: WebSocket, broadcaster: Arc<EventBroadcaster>) {
+    // Subscribe to events
+    let mut rx = broadcaster.subscribe();
+
+    // Send history first
+    let history = broadcaster.get_history(Some(50));
+    for event in history {
+        if let Ok(json) = serde_json::to_string(&event) {
+            if socket.send(Message::Text(json)).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    // Stream live events
+    loop {
+        tokio::select! {
+            event_result = rx.recv() => {
+                match event_result {
+                    Ok(event) => {
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            if socket.send(Message::Text(json)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Channel closed or lagged
+                        break;
+                    }
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        // Handle client commands
+                        if text == "ping" {
+                            if socket.send(Message::Text("pong".to_string())).await.is_err() {
+                                break;
+                            }
+                        } else if text == "history" {
+                            // Resend history
+                            let history = broadcaster.get_history(Some(50));
+                            for event in history {
+                                if let Ok(json) = serde_json::to_string(&event) {
+                                    if socket.send(Message::Text(json)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

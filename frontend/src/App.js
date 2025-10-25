@@ -6,6 +6,7 @@ import Dashboard from './components/Dashboard';
 import ModeSelector from './components/ModeSelector';
 import ReceiverDashboard from './components/ReceiverDashboard';
 import ReceivedFilesList from './components/ReceivedFilesList';
+import EventStream from './components/EventStream';
 import api from './services/api';
 import receiverApi from './services/receiverApi';
 
@@ -96,6 +97,44 @@ function App() {
         }
         return prev;
       });
+    }
+  };
+
+  const handleEvent = (event) => {
+    // Handle events from the new event stream
+    const { type, data } = event;
+
+    switch (type) {
+      case 'TransferStarted':
+        // Reload transfers to show the new one
+        loadTransfers();
+        break;
+
+      case 'TransferProgress':
+        // Update transfer progress in real-time
+        setTransfers(prev => {
+          const index = prev.findIndex(t => t.session_id === data.session_id);
+          if (index >= 0) {
+            const updated = [...prev];
+            updated[index] = {
+              ...updated[index],
+              progress_percent: data.progress_percent,
+              current_speed_bps: data.speed_mbps * 1_000_000,
+            };
+            return updated;
+          }
+          return prev;
+        });
+        break;
+
+      case 'TransferCompleted':
+      case 'TransferFailed':
+        // Reload to get final status
+        setTimeout(loadTransfers, 500);
+        break;
+
+      default:
+        break;
     }
   };
 
@@ -201,6 +240,7 @@ function App() {
         {mode === 'sender' ? (
           <>
             <Dashboard stats={stats} />
+            <EventStream onEvent={handleEvent} />
             <FileUpload onUpload={handleFileUpload} />
             <TransferList 
               transfers={transfers}

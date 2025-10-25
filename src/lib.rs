@@ -1,7 +1,11 @@
 pub mod api;
 pub mod chunk;
+pub mod comparison;
 pub mod coordinator;
+pub mod events;
 pub mod integrity;
+pub mod multipath;
 pub mod network;
 pub mod priority;
 pub mod session;
+pub mod simulator;
