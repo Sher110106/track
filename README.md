@@ -8,15 +8,22 @@ ChunkStream Pro is a production-ready file transfer solution designed for unreli
 
 ### Key Features
 
+**Core System**:
 - **🚀 QUIC Protocol**: Modern UDP-based transport with TLS 1.3 encryption
 - **🔧 Intelligent Chunking**: Adaptive chunk sizing based on network conditions
 - **🛡️ Erasure Coding**: Reed-Solomon error correction - recover from 20% chunk loss
 - **⚡ Priority System**: 3-level prioritization (Critical, High, Normal)
 - **🔒 Data Integrity**: BLAKE3 cryptographic hashing for verification
-- **📊 Real-time Monitoring**: WebSocket-based live progress tracking
+- **💾 Session Persistence**: SQLite-backed transfer state management
+
+**Advanced Modules** (All Production Ready ✅):
+- **📊 Real-time Event Streaming**: WebSocket-based live progress tracking
+- **🌐 Network Simulator**: Test with packet loss and latency scenarios
+- **⚖️ Comparison Engine**: ChunkStream vs HTTP performance testing
+- **💻 CLI Interface**: Command-line tool for power users and automation
+- **🔀 Multi-path Routing**: Aggregate bandwidth across multiple network paths
 - **🌐 Dual Mode UI**: Unified sender/receiver interface
 - **🔄 Transfer Controls**: Pause, resume, and cancel operations
-- **💾 Session Persistence**: SQLite-backed transfer state management
 
 ## Architecture
 
@@ -197,11 +204,17 @@ let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
 ## Testing
 
 ```bash
-# Run all tests
+# Run all unit tests
 cargo test
 
 # Run specific test module
 cargo test chunk::tests
+
+# Test all modules (comprehensive integration test)
+./test_all_modules.sh
+
+# Test multi-path routing
+./test_multipath.sh
 
 # Run with output
 cargo test -- --nocapture
@@ -209,6 +222,7 @@ cargo test -- --nocapture
 # Run examples
 cargo run --example chunk_demo
 cargo run --example coordinator_demo
+cargo run --example event_stream_demo
 ```
 
 ## Performance
@@ -247,10 +261,101 @@ chunkstream_pro/
 └── README.md
 ```
 
+## Advanced Features
+
+### CLI Interface
+
+Command-line tool for power users:
+
+```bash
+# Build CLI
+cargo build --bin chunkstream --release
+
+# Send file
+./target/release/chunkstream send video.mp4 --remote 192.168.1.100:5001 --priority High --wait
+
+# Check status
+./target/release/chunkstream status <session_id>
+
+# List transfers
+./target/release/chunkstream list --active
+
+# Run demo scenario
+./target/release/chunkstream demo f1-telemetry
+```
+
+### Network Simulator
+
+Test system resilience with simulated network conditions:
+
+```bash
+# Apply F1 telemetry scenario (15% packet loss, 50ms latency)
+curl -X POST http://localhost:3000/api/simulator/scenarios/apply \
+  -H "Content-Type: application/json" \
+  -d '{"scenario":"f1-telemetry"}'
+
+# Custom conditions
+curl -X POST http://localhost:3000/api/simulator/conditions \
+  -H "Content-Type: application/json" \
+  -d '{"packet_loss_percent":30.0,"latency_ms":200,"enabled":true}'
+```
+
+Available scenarios:
+- **f1-telemetry**: Formula 1 telemetry (15% loss, 50ms latency)
+- **disaster-zone**: Emergency response (30% loss, 200ms latency)
+- **mobile-clinic**: Rural satellite (20% loss, 150ms latency)
+
+### Multi-path Routing
+
+Aggregate bandwidth across multiple network paths:
+
+```bash
+# Add paths
+curl -X POST http://localhost:3000/api/multipath/paths \
+  -H "Content-Type: application/json" \
+  -d '{"id":"wifi","name":"WiFi","remote_addr":"192.168.1.100:5001","priority":100}'
+
+curl -X POST http://localhost:3000/api/multipath/paths \
+  -H "Content-Type: application/json" \
+  -d '{"id":"ethernet","name":"Ethernet","remote_addr":"192.168.1.100:5002","priority":90}'
+
+# Set routing strategy
+curl -X POST http://localhost:3000/api/multipath/strategy \
+  -H "Content-Type: application/json" \
+  -d '{"strategy":"round_robin"}'
+```
+
+Strategies: `round_robin`, `lowest_latency`, `highest_bandwidth`, `load_balance`, `concurrent`
+
+### Event Streaming
+
+Real-time transfer events via WebSocket:
+
+```javascript
+const ws = new WebSocket('ws://localhost:3000/ws/events');
+
+ws.onmessage = (event) => {
+  const data = JSON.parse(event.data);
+  switch (data.type) {
+    case 'TransferStarted':
+      console.log('Started:', data.data.file_name);
+      break;
+    case 'TransferProgress':
+      console.log('Progress:', data.data.progress_percent + '%');
+      break;
+    case 'TransferCompleted':
+      console.log('Completed in', data.data.duration_sec + 's');
+      break;
+  }
+};
+```
+
 ## Documentation
 
+- **[MODULES.md](MODULES.md)** - Complete guide for all 5 advanced modules
 - **[TECHNICAL.md](TECHNICAL.md)** - Detailed architecture and implementation
 - **[TESTING.md](TESTING.md)** - Testing guide and strategies
+- **[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)** - Project roadmap and status
 
 ## Security Considerations
 

@@ -2,10 +2,13 @@ use crate::chunk::{Chunk, ChunkManager, FileManifest, Priority};
 use crate::coordinator::error::{CoordinatorError, CoordinatorResult};
 use crate::coordinator::state_machine::TransferStateMachine;
 use crate::coordinator::types::{TransferEvent, TransferProgress, TransferState};
+use crate::events::EventBroadcaster;
 use crate::integrity::IntegrityVerifier;
+use crate::multipath::MultiPathRouter;
 use crate::network::QuicTransport;
 use crate::priority::PriorityQueue;
 use crate::session::{SessionState, SessionStatus, SessionStore};
+use crate::simulator::NetworkSimulator;
 use dashmap::DashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,6 +22,9 @@ pub struct TransferCoordinator {
     transport: Arc<QuicTransport>,
     queue: Arc<PriorityQueue>,
     session_store: Arc<SessionStore>,
+    event_broadcaster: Option<Arc<EventBroadcaster>>,
+    simulator: Option<Arc<NetworkSimulator>>,
+    multipath_router: Option<Arc<MultiPathRouter>>,
 
     // Active transfers
     active_transfers: Arc<DashMap<String, TransferStateMachine>>,
@@ -44,9 +50,37 @@ impl TransferCoordinator {
             transport: Arc::new(transport),
             queue: Arc::new(queue),
             session_store: Arc::new(session_store),
+            event_broadcaster: None,
+            simulator: None,
+            multipath_router: None,
             active_transfers: Arc::new(DashMap::new()),
             recent_transfers: Arc::new(DashMap::new()),
             file_to_session: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Set the event broadcaster for real-time event streaming
+    pub fn with_event_broadcaster(mut self, broadcaster: Arc<EventBroadcaster>) -> Self {
+        self.event_broadcaster = Some(broadcaster);
+        self
+    }
+
+    /// Set the network simulator for testing resilience
+    pub fn with_simulator(mut self, simulator: Arc<NetworkSimulator>) -> Self {
+        self.simulator = Some(simulator);
+        self
+    }
+
+    /// Set the multipath router for multiple network paths
+    pub fn with_multipath(mut self, router: Arc<MultiPathRouter>) -> Self {
+        self.multipath_router = Some(router);
+        self
+    }
+
+    /// Emit an event if broadcaster is available
+    fn emit_event(&self, event: crate::events::TransferEvent) {
+        if let Some(broadcaster) = &self.event_broadcaster {
+            broadcaster.broadcast(event);
         }
     }
 
@@ -91,17 +125,34 @@ impl TransferCoordinator {
             .insert(session_id.clone(), state_machine.clone());
         self.recent_transfers
             .insert(session_id.clone(), state_machine);
-        self.file_to_session.insert(file_id, session_id.clone());
+        self.file_to_session.insert(file_id.clone(), session_id.clone());
+
+        // Emit TransferStarted event
+        self.emit_event(crate::events::TransferEvent::TransferStarted {
+            session_id: session_id.clone(),
+            file_name: file_path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            file_size: manifest.total_size,
+            priority,
+        });
 
         // Start transfer worker
         let coordinator = self.clone();
         let worker_session_id = session_id.clone();
+        let worker_manifest = manifest.clone();
         tokio::spawn(async move {
             if let Err(e) = coordinator
-                .transfer_worker(worker_session_id.clone(), manifest, chunks, receiver_addr)
+                .transfer_worker(worker_session_id.clone(), worker_manifest, chunks, receiver_addr)
                 .await
             {
                 eprintln!("Transfer worker failed for {worker_session_id}: {e}");
+                // Emit failure event
+                coordinator.emit_event(crate::events::TransferEvent::TransferFailed {
+                    session_id: worker_session_id,
+                    error: e.to_string(),
+                });
             }
         });
 
@@ -248,6 +299,7 @@ impl TransferCoordinator {
         chunks: Vec<Chunk>,
         receiver_addr: Option<SocketAddr>,
     ) -> CoordinatorResult<()> {
+        let start_time = std::time::Instant::now();
         let state_machine = self
             .active_transfers
             .get(&session_id)
@@ -265,6 +317,10 @@ impl TransferCoordinator {
         let mut chunks_to_transfer: Vec<u32> = (0..manifest.total_chunks)
             .filter(|n| !completed_set.contains(n))
             .collect();
+
+        // Track progress for event emission
+        let mut last_progress_emit = std::time::Instant::now();
+        let mut bytes_at_last_emit = (completed_set.len() as u64) * (manifest.chunk_size as u64);
 
         // Enqueue chunks (only if we have them)
         for chunk in chunks {
@@ -339,8 +395,42 @@ impl TransferCoordinator {
                         chunk_number: chunk_num,
                     })?;
 
+                    // Emit ChunkTransferred event
+                    self.emit_event(crate::events::TransferEvent::ChunkTransferred {
+                        session_id: session_id.clone(),
+                        chunk_number: chunk_num,
+                        total_chunks: manifest.total_chunks,
+                        bytes_transferred: chunk.data.len() as u64,
+                    });
+
                     // Remove from list
                     chunks_to_transfer.retain(|n| *n != chunk_num);
+
+                    // Emit progress update every second
+                    if last_progress_emit.elapsed() >= Duration::from_secs(1) {
+                        let bytes_transferred = ((manifest.total_chunks - chunks_to_transfer.len() as u32) as u64)
+                            * (manifest.chunk_size as u64);
+                        let progress_percent = (bytes_transferred as f32 / manifest.total_size as f32) * 100.0;
+                        
+                        // Calculate speed
+                        let bytes_delta = bytes_transferred.saturating_sub(bytes_at_last_emit);
+                        let time_delta = last_progress_emit.elapsed().as_secs_f32();
+                        let speed_bps = if time_delta > 0.0 {
+                            (bytes_delta as f32 * 8.0) / time_delta
+                        } else {
+                            0.0
+                        };
+                        let speed_mbps = speed_bps / 1_000_000.0;
+
+                        self.emit_event(crate::events::TransferEvent::TransferProgress {
+                            session_id: session_id.clone(),
+                            progress_percent,
+                            speed_mbps,
+                        });
+
+                        last_progress_emit = std::time::Instant::now();
+                        bytes_at_last_emit = bytes_transferred;
+                    }
 
                     // Check if all chunks transferred
                     if chunks_to_transfer.is_empty() {
@@ -367,6 +457,20 @@ impl TransferCoordinator {
             state_machine.transition(TransferEvent::TransferComplete)?;
             self.active_transfers.remove(&session_id);
             // Keep in recent_transfers for display
+
+            // Emit completion event
+            let duration_sec = start_time.elapsed().as_secs_f32();
+            let average_speed_mbps = if duration_sec > 0.0 {
+                (manifest.total_size as f32 * 8.0) / (duration_sec * 1_000_000.0)
+            } else {
+                0.0
+            };
+
+            self.emit_event(crate::events::TransferEvent::TransferCompleted {
+                session_id: session_id.clone(),
+                duration_sec,
+                average_speed_mbps,
+            });
         }
 
         Ok(())
@@ -381,6 +485,9 @@ impl Clone for TransferCoordinator {
             transport: self.transport.clone(),
             queue: self.queue.clone(),
             session_store: self.session_store.clone(),
+            event_broadcaster: self.event_broadcaster.clone(),
+            simulator: self.simulator.clone(),
+            multipath_router: self.multipath_router.clone(),
             active_transfers: self.active_transfers.clone(),
             recent_transfers: self.recent_transfers.clone(),
             file_to_session: self.file_to_session.clone(),
